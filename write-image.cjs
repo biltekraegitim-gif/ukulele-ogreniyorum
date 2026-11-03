@@ -1,0 +1,1 @@
+let input=''; const size=Number(process.argv[2]); process.stdin.setEncoding('utf8'); process.stdin.on('data', chunk=>{input+=chunk.replace(/\s/g,''); if(input.length>=size){require('node:fs').writeFileSync('public/logo-ukulele-clean.png',Buffer.from(input.slice(0,size),'base64'));process.exit(0);}});
