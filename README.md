@@ -15,7 +15,9 @@ Web uygulaması Vite adresinde, API `http://localhost:3001` adresinde çalışı
 
 ## Yönetici hesabı
 
-Yönetici parolası kaynak koda veya veritabanına yazılmaz. Scrypt hash üretin:
+Canlı Vercel API'si Neon Postgres kullanır. `DATABASE_URL` değerini Vercel Production ortamına ekleyin. İlk yönetici girişi için `ADMIN_INITIAL_PASSWORD` değerini de geçici olarak Production ortamına girin. İlk başarılı girişte parola için rastgele salt içeren scrypt hash'i Neon'daki `admin_credentials` tablosuna yazılır; sonraki girişler hash'i Neon'dan doğrular. İlk girişten sonra `ADMIN_INITIAL_PASSWORD` Vercel'den kaldırılmalıdır.
+
+Yerel geliştirmede ham parola kaynak koda veya veritabanına yazılmaz. Scrypt hash üretin:
 
 ```powershell
 pnpm hash:admin -- "uzun-ve-gizli-parolaniz"
