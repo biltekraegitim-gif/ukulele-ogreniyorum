@@ -127,7 +127,7 @@ export default async function handler(req: Request, res: Response) {
   if (!process.env.DATABASE_URL) return error(res, 503, 'Neon veritabanı bağlantısı yapılandırılmamış.');
   const sql: any = neon(process.env.DATABASE_URL);
   const url = new URL(req.url || '/', 'https://ukulele-ogreniyorum.vercel.app');
-  const route = url.pathname.replace(/^\/api\/?/, '').replace(/\/$/, '');
+  const route = (url.searchParams.get('path') || url.pathname.replace(/^\/api\/?/, '')).replace(/\/$/, '');
   const method = (req.method || 'GET').toUpperCase();
   const body = bodyObject(req.body);
 
