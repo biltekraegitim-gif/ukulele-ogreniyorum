@@ -30,23 +30,6 @@ const verifyPassword = async (password: string, stored: string) => {
   return actual.length === target.length && timingSafeEqual(actual, target);
 };
 
-async function ensureSchema(sql: any) {
-  await sql`CREATE TABLE IF NOT EXISTS institutions (id TEXT PRIMARY KEY, name TEXT NOT NULL, teacher_limit INTEGER NOT NULL, student_limit INTEGER NOT NULL, teacher_code TEXT NOT NULL UNIQUE CHECK(length(teacher_code)=8), active BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`;
-  await sql`CREATE TABLE IF NOT EXISTS teachers (id TEXT PRIMARY KEY, institution_id TEXT NOT NULL REFERENCES institutions(id), first_name TEXT NOT NULL, last_name TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE(institution_id, first_name, last_name))`;
-  await sql`CREATE TABLE IF NOT EXISTS teacher_access_codes (id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE CHECK(length(code)=8), institution_id TEXT NOT NULL REFERENCES institutions(id), teacher_id TEXT UNIQUE REFERENCES teachers(id) ON DELETE SET NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`;
-  await sql`CREATE TABLE IF NOT EXISTS classrooms (id TEXT PRIMARY KEY, teacher_id TEXT NOT NULL REFERENCES teachers(id), institution_id TEXT NOT NULL REFERENCES institutions(id), name TEXT NOT NULL, student_limit INTEGER NOT NULL CHECK(student_limit>0), created_at TIMESTAMPTZ NOT NULL DEFAULT now())`;
-  await sql`CREATE TABLE IF NOT EXISTS students (id TEXT PRIMARY KEY, student_code_id TEXT NOT NULL UNIQUE, classroom_id TEXT NOT NULL REFERENCES classrooms(id), institution_id TEXT NOT NULL REFERENCES institutions(id), first_name TEXT NOT NULL, last_name TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`;
-  await sql`CREATE TABLE IF NOT EXISTS student_codes (id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE CHECK(length(code)=8), classroom_id TEXT NOT NULL REFERENCES classrooms(id), institution_id TEXT NOT NULL REFERENCES institutions(id), student_id TEXT UNIQUE REFERENCES students(id) ON DELETE SET NULL, status TEXT NOT NULL DEFAULT 'unused' CHECK(status IN ('unused','active')), created_at TIMESTAMPTZ NOT NULL DEFAULT now())`;
-  await sql`CREATE TABLE IF NOT EXISTS modules (id TEXT PRIMARY KEY, title TEXT NOT NULL, position INTEGER NOT NULL UNIQUE)`;
-  await sql`CREATE TABLE IF NOT EXISTS student_progress (id TEXT PRIMARY KEY, student_id TEXT NOT NULL REFERENCES students(id), module_id TEXT NOT NULL REFERENCES modules(id), status TEXT NOT NULL DEFAULT 'locked' CHECK(status IN ('locked','available','student_completed','teacher_approved')), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE(student_id,module_id))`;
-  await sql`CREATE TABLE IF NOT EXISTS teacher_approvals (id TEXT PRIMARY KEY, student_progress_id TEXT NOT NULL REFERENCES student_progress(id), teacher_id TEXT NOT NULL REFERENCES teachers(id), approved_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE(student_progress_id))`;
-  await sql`CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, role TEXT NOT NULL CHECK(role IN ('admin','teacher','student')), user_id TEXT NOT NULL, expires_at BIGINT NOT NULL)`;
-  await sql`CREATE TABLE IF NOT EXISTS admin_credentials (id SMALLINT PRIMARY KEY CHECK(id=1), password_hash TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`;
-  await sql`CREATE INDEX IF NOT EXISTS idx_classroom_teacher ON classrooms(teacher_id)`;
-  await sql`CREATE INDEX IF NOT EXISTS idx_codes_classroom ON student_codes(classroom_id)`;
-  await sql`CREATE INDEX IF NOT EXISTS idx_progress_student ON student_progress(student_id)`;
-}
-
 async function getSession(sql: any, req: Request): Promise<Session | null> {
   const value = cookie(req);
   if (!value) return null;
@@ -78,10 +61,20 @@ function parsePerson(body: Record<string, unknown>): Person | null {
 }
 
 async function adminInstitutions(sql: any, res: Response) {
-  const [totals] = await sql`SELECT COALESCE(sum(student_limit) FILTER (WHERE active),0)::int AS allocated,(SELECT count(*)::int FROM students) AS used FROM institutions`;
-  const institutions = await sql`SELECT i.id,i.name,i.teacher_limit AS "teacherLimit",i.student_limit AS "studentLimit",(SELECT count(*)::int FROM teachers t WHERE t.institution_id=i.id) AS "teacherCount",(SELECT count(*)::int FROM students s WHERE s.institution_id=i.id) AS "studentCount" FROM institutions i ORDER BY i.created_at DESC`;
+  const [totalsRows, institutions, codes] = await Promise.all([
+    sql`SELECT COALESCE(sum(student_limit) FILTER (WHERE active),0)::int AS allocated,(SELECT count(*)::int FROM students) AS used FROM institutions`,
+    sql`SELECT i.id,i.name,i.teacher_limit AS "teacherLimit",i.student_limit AS "studentLimit",(SELECT count(*)::int FROM teachers t WHERE t.institution_id=i.id) AS "teacherCount",(SELECT count(*)::int FROM students s WHERE s.institution_id=i.id) AS "studentCount" FROM institutions i ORDER BY i.created_at DESC`,
+    sql`SELECT institution_id AS "institutionId",code,teacher_id AS "teacherId" FROM teacher_access_codes ORDER BY created_at`,
+  ]);
+  const [totals] = totalsRows;
+  const codesByInstitution = new Map<string, Array<{ code: string; teacherId: string | null }>>();
+  for (const code of codes as Array<{ institutionId: string; code: string; teacherId: string | null }>) {
+    const list = codesByInstitution.get(code.institutionId) || [];
+    list.push({ code: code.code, teacherId: code.teacherId });
+    codesByInstitution.set(code.institutionId, list);
+  }
   for (const institution of institutions as Array<Record<string, unknown>>) {
-    institution.teacherCodes = await sql`SELECT code,teacher_id AS "teacherId" FROM teacher_access_codes WHERE institution_id=${institution.id} ORDER BY created_at`;
+    institution.teacherCodes = codesByInstitution.get(String(institution.id)) || [];
   }
   res.json({ capacity: { total: CAPACITY, allocated: Number(totals?.allocated || 0), used: Number(totals?.used || 0) }, institutions });
 }
@@ -98,7 +91,7 @@ async function uniqueCode(sql: any, table: 'teacher_access_codes' | 'student_cod
 async function teacherLogin(sql: any, req: Request, res: Response, body: Record<string, unknown>) {
   const person = parsePerson(body);
   if (!person) return error(res, 400, 'Ad, soyad ve 8 haneli öğretmen kodunu kontrol et.');
-  const [access] = await sql`SELECT tac.id,tac.teacher_id AS "teacherId",tac.institution_id AS "institutionId",i.active FROM teacher_access_codes tac JOIN institutions i ON i.id=tac.institution_id WHERE tac.code=${person.code}`;
+  const [access] = await sql`SELECT tac.id,tac.teacher_id AS "teacherId",tac.institution_id AS "institutionId",i.name AS institution,i.active FROM teacher_access_codes tac JOIN institutions i ON i.id=tac.institution_id WHERE tac.code=${person.code}`;
   if (!access || !access.active) return error(res, 401, 'Öğretmen kodu geçersiz veya kurum aktif değil.');
   let teacherId = String(access.teacherId || '');
   if (teacherId) {
@@ -120,7 +113,7 @@ async function teacherLogin(sql: any, req: Request, res: Response, body: Record<
     if (!claimed.length) return error(res, 409, 'Bu kod başka bir öğretmene bağlandı.');
   }
   await issueSession(sql, req, res, 'teacher', teacherId, body.remember === true);
-  return res.json({ ok: true });
+  return res.json({ ok: true, user: { role: 'teacher', id: teacherId, firstName: person.firstName, lastName: person.lastName, institution: access.institution } });
 }
 
 export default async function handler(req: Request, res: Response) {
@@ -132,18 +125,14 @@ export default async function handler(req: Request, res: Response) {
   const body = bodyObject(req.body);
 
   try {
-    await ensureSchema(sql);
-
     if (route === 'session' && method === 'GET') {
-      const session = await getSession(sql, req);
+      const value = cookie(req);
+      if (!value) return res.json({ user: null });
+      const [session] = await sql`SELECT s.role,s.user_id AS "userId",t.first_name AS "teacherFirstName",t.last_name AS "teacherLastName",ti.name AS "teacherInstitution",st.first_name AS "studentFirstName",st.last_name AS "studentLastName",c.name AS classroom,si.name AS "studentInstitution" FROM sessions s LEFT JOIN teachers t ON s.role='teacher' AND t.id=s.user_id LEFT JOIN institutions ti ON ti.id=t.institution_id LEFT JOIN students st ON s.role='student' AND st.id=s.user_id LEFT JOIN classrooms c ON c.id=st.classroom_id LEFT JOIN institutions si ON si.id=st.institution_id WHERE s.token_hash=${digest(decodeURIComponent(value))} AND s.expires_at>${Date.now()} LIMIT 1`;
       if (!session) return res.json({ user: null });
       if (session.role === 'admin') return res.json({ user: { role: 'admin', name: 'Kenan Ovalı' } });
-      if (session.role === 'teacher') {
-        const [teacher] = await sql`SELECT t.id,t.first_name AS "firstName",t.last_name AS "lastName",i.name AS institution FROM teachers t JOIN institutions i ON i.id=t.institution_id WHERE t.id=${session.userId}`;
-        return res.json({ user: teacher ? { role: 'teacher', ...teacher } : null });
-      }
-      const [student] = await sql`SELECT s.id,s.first_name AS "firstName",s.last_name AS "lastName",c.name AS classroom,i.name AS institution FROM students s JOIN classrooms c ON c.id=s.classroom_id JOIN institutions i ON i.id=s.institution_id WHERE s.id=${session.userId}`;
-      return res.json({ user: student ? { role: 'student', ...student } : null });
+      if (session.role === 'teacher') return res.json({ user: { role: 'teacher', id: session.userId, firstName: session.teacherFirstName, lastName: session.teacherLastName, institution: session.teacherInstitution } });
+      return res.json({ user: { role: 'student', id: session.userId, firstName: session.studentFirstName, lastName: session.studentLastName, classroom: session.classroom, institution: session.studentInstitution } });
     }
 
     if (route === 'logout' && method === 'POST') {
@@ -168,7 +157,7 @@ export default async function handler(req: Request, res: Response) {
         if (!saved || !(await verifyPassword(password, String(saved.hash)))) return error(res, 401, 'Yönetici şifresi doğrulanamadı.');
       } else if (!(await verifyPassword(password, String(credential.hash)))) return error(res, 401, 'Şifre doğru değil.');
       await issueSession(sql, req, res, 'admin', 'kenan-ovali', true);
-      return res.json({ ok: true });
+      return res.json({ ok: true, user: { role: 'admin', name: 'Kenan Ovalı' } });
     }
 
     if (route === 'admin/institutions' || route.startsWith('admin/institutions/')) {
@@ -291,7 +280,7 @@ export default async function handler(req: Request, res: Response) {
       const studentCode = str(body.code);
       const firstName = str(body.firstName); const lastName = str(body.lastName);
       if (!/^\d{8}$/.test(studentCode) || (firstName && (firstName.length > 60)) || (lastName && lastName.length > 60)) return error(res, 400, 'Öğrenci kodunu ve ad soyadı kontrol et.');
-      const [row] = await sql`SELECT sc.id,sc.status,sc.student_id AS "studentId",sc.classroom_id AS "classroomId",sc.institution_id AS "institutionId",i.active FROM student_codes sc JOIN institutions i ON i.id=sc.institution_id WHERE sc.code=${studentCode}`;
+      const [row] = await sql`SELECT sc.id,sc.status,sc.student_id AS "studentId",sc.classroom_id AS "classroomId",sc.institution_id AS "institutionId",c.name AS classroom,i.name AS institution,s.first_name AS "firstName",s.last_name AS "lastName",i.active FROM student_codes sc JOIN institutions i ON i.id=sc.institution_id JOIN classrooms c ON c.id=sc.classroom_id LEFT JOIN students s ON s.id=sc.student_id WHERE sc.code=${studentCode}`;
       if (!row || !row.active) return error(res, 401, 'Öğrenci kodu geçersiz veya kurum aktif değil.');
       if (row.status === 'unused') {
         if (!firstName || !lastName) return res.json({ needsRegistration: true });
@@ -303,11 +292,11 @@ export default async function handler(req: Request, res: Response) {
           ...modules.map((module: { id: string }, index: number) => tx`INSERT INTO student_progress(id,student_id,module_id,status) VALUES(${id()},${studentId},${module.id},${index === 0 ? 'available' : 'locked'})`),
         ]);
         await issueSession(sql, req, res, 'student', studentId, body.remember === true);
-        return res.json({ ok: true });
+        return res.json({ ok: true, user: { role: 'student', id: studentId, firstName, lastName, classroom: row.classroom, institution: row.institution } });
       }
       if (!row.studentId) return error(res, 409, 'Bu öğrenci kodu kullanım durumu tutarsız. Yönetici desteği gerekli.');
       await issueSession(sql, req, res, 'student', String(row.studentId), body.remember === true);
-      return res.json({ ok: true });
+      return res.json({ ok: true, user: { role: 'student', id: row.studentId, firstName: row.firstName, lastName: row.lastName, classroom: row.classroom, institution: row.institution } });
     }
 
     if (route === 'student/dashboard' && method === 'GET') {
